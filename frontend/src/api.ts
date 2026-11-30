@@ -34,6 +34,14 @@ export async function apiRequest<T>(
   path: string,
   init: RequestInit = {},
 ): Promise<T> {
+  const response = await apiFetch(path, init)
+  return await response.json() as T
+}
+
+export async function apiFetch(
+  path: string,
+  init: RequestInit = {},
+): Promise<Response> {
   const headers = new Headers(init.headers)
   const token = localStorage.getItem(AUTH_TOKEN_KEY)
   if (token) headers.set('Authorization', `Bearer ${token}`)
@@ -51,17 +59,17 @@ export async function apiRequest<T>(
     )
   }
 
-  const responseBody = await response.json().catch(() => null) as
-    | { detail?: string | Array<{ msg?: string }>; message?: string }
-    | null
   if (!response.ok) {
+    const responseBody = await response.json().catch(() => null) as
+      | { detail?: string | Array<{ msg?: string }>; message?: string }
+      | null
     const detail = responseBody?.detail
     const message = Array.isArray(detail)
       ? detail.map((item) => item.msg).filter(Boolean).join(' ')
       : detail ?? responseBody?.message ?? 'The request could not be completed.'
     throw new ApiError(message || 'The request could not be completed.', response.status)
   }
-  return responseBody as T
+  return response
 }
 
 export type AuthUser = {

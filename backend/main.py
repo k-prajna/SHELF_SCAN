@@ -9,7 +9,10 @@ import os
 import re
 import secrets
 import smtplib
-from pathlib import Path
+import zipfile
+import xml.etree.ElementTree as ET
+from io import BytesIO
+from pathlib import Path, PurePosixPath
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from typing import Any, Generator
@@ -19,14 +22,17 @@ from uuid import uuid4
 import bcrypt
 import httpx
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi.responses import Response
 from fastapi.middleware.cors import CORSMiddleware
 from jose import JWTError, jwt
 from pydantic import BaseModel, Field, field_validator
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, JSON, String, Text, UniqueConstraint, create_engine, delete, func, inspect, select, text, update
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, JSON, LargeBinary, String, Text, UniqueConstraint, create_engine, delete, func, inspect, select, text, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+
+from recommendation_service import load_model, normalize_isbn, rank_personalized, rank_popular
 
 load_dotenv()
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
@@ -52,6 +58,7 @@ ADMIN_EMAILS = {
 
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+MAX_BOOK_UPLOAD_BYTES = 25 * 1024 * 1024
 
 database_url = os.getenv("DATABASE_URL")
 if not database_url:
@@ -144,6 +151,62 @@ class Book(Base):
     price_currency: Mapped[str | None] = mapped_column(String(8))
     price_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     metadata_source: Mapped[str] = mapped_column(String(30), default="catalog", nullable=False)
+    language: Mapped[str] = mapped_column(String(80), default="Unknown", nullable=False)
+    reading_access: Mapped[str] = mapped_column(String(30), default="Metadata Only", nullable=False)
+    reading_url: Mapped[str | None] = mapped_column(Text)
+    download_url: Mapped[str | None] = mapped_column(Text)
+
+
+class DigitalBook(Base):
+    __tablename__ = "digital_books"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    owner_user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(300), nullable=False)
+    author: Mapped[str] = mapped_column(String(300), default="", nullable=False)
+    language: Mapped[str] = mapped_column(String(80), default="Unknown", nullable=False)
+    format: Mapped[str] = mapped_column(String(8), nullable=False)
+    file_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    file_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    content: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class ReadingProgress(Base):
+    __tablename__ = "reading_progress"
+    __table_args__ = (UniqueConstraint("user_id", "digital_book_id", name="uq_reading_progress_user_book"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    digital_book_id: Mapped[str] = mapped_column(ForeignKey("digital_books.id", ondelete="CASCADE"), index=True)
+    position: Mapped[str] = mapped_column(String(500), default="0", nullable=False)
+    page_number: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    progress_percent: Mapped[float] = mapped_column(Float, default=0, nullable=False)
+    duration_seconds: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class ReadingSession(Base):
+    __tablename__ = "reading_sessions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    digital_book_id: Mapped[str] = mapped_column(ForeignKey("digital_books.id", ondelete="CASCADE"), index=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    duration_seconds: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+
+class ReadingBookmark(Base):
+    __tablename__ = "reading_bookmarks"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    digital_book_id: Mapped[str] = mapped_column(ForeignKey("digital_books.id", ondelete="CASCADE"), index=True)
+    position: Mapped[str] = mapped_column(String(500), nullable=False)
+    page_number: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    excerpt: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
 class ScannedShelf(Base):
@@ -332,6 +395,33 @@ class CartQuantityPayload(BaseModel):
     quantity: int = Field(ge=1, le=99)
 
 
+class ReadingProgressPayload(BaseModel):
+    position: str = Field(min_length=1, max_length=500)
+    page_number: int = Field(default=1, ge=1)
+    progress_percent: float = Field(ge=0, le=100)
+    duration_seconds: int = Field(default=0, ge=0, le=3600)
+
+
+class BookmarkPayload(BaseModel):
+    position: str = Field(min_length=1, max_length=500)
+    page_number: int = Field(default=1, ge=1)
+    excerpt: str = Field(default="", max_length=3000)
+
+
+class TranslationPayload(BaseModel):
+    text: str = Field(min_length=1, max_length=3000)
+    target_language: str = Field(min_length=2, max_length=80)
+    task: str = Field(default="translate", pattern="^(translate|explain)$")
+
+    @field_validator("text", "target_language")
+    @classmethod
+    def values_must_not_be_blank(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("This value cannot be blank.")
+        return normalized
+
+
 EMAIL_PATTERN = re.compile(
     r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@"
     r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
@@ -425,6 +515,7 @@ def get_current_user(
                 (User.last_active_at.is_(None)) | (User.last_active_at < now - timedelta(seconds=ACTIVITY_UPDATE_SECONDS)),
             )
             .values(last_active_at=now)
+            .execution_options(synchronize_session=False)
         )
         db.commit()
         user.last_active_at = now
@@ -524,6 +615,10 @@ def serialize_book(book: Book) -> dict[str, Any]:
         "price_currency": book.price_currency if current_price else None,
         "price_updated_at": price_updated_at.isoformat() if current_price else None,
         "metadata_source": book.metadata_source,
+        "language": book.language,
+        "reading_access": book.reading_access,
+        "reading_url": book.reading_url,
+        "download_url": book.download_url,
     }
 
 
@@ -541,6 +636,26 @@ def serialize_user(user: User) -> dict[str, Any]:
 
 def normalized_title(value: str) -> str:
     return re.sub(r"[^a-z0-9]", "", value.casefold())
+
+
+LANGUAGE_NAMES = {
+    "en": "English", "eng": "English", "kn": "Kannada", "kan": "Kannada",
+    "hi": "Hindi", "hin": "Hindi", "ml": "Malayalam", "mal": "Malayalam",
+    "ta": "Tamil", "tam": "Tamil", "te": "Telugu", "tel": "Telugu",
+    "sa": "Sanskrit", "san": "Sanskrit", "bn": "Bengali", "ben": "Bengali",
+    "mr": "Marathi", "mar": "Marathi", "gu": "Gujarati", "guj": "Gujarati",
+    "pa": "Punjabi", "pan": "Punjabi", "ur": "Urdu", "urd": "Urdu",
+    "fr": "French", "fre": "French", "de": "German", "ger": "German",
+    "es": "Spanish", "spa": "Spanish", "ja": "Japanese", "jpn": "Japanese",
+    "zh": "Chinese", "chi": "Chinese",
+}
+
+
+def language_name(value: Any) -> str:
+    if isinstance(value, list):
+        value = value[0] if value else ""
+    code = str(value or "").strip().casefold()
+    return LANGUAGE_NAMES.get(code, code.upper() if len(code) == 2 else code.title() or "Unknown")
 
 
 async def lookup_google_book(title: str, author: str, api_key: str, db: Session) -> Book | None:
@@ -683,7 +798,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=sorted(allowed_origins),
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
 
@@ -705,10 +820,14 @@ def initialize_database() -> None:
                 "password_changed_at": "TIMESTAMP WITH TIME ZONE",
             }
             if engine.dialect.name == "postgresql":
-                migration_file = Path(__file__).parent / "migrations" / "001_activity_and_book_commerce.sql"
-                for statement in migration_file.read_text(encoding="utf-8").split(";"):
-                    if statement.strip():
-                        connection.execute(text(statement))
+                for migration_name in (
+                    "001_activity_and_book_commerce.sql",
+                    "002_digital_reading.sql",
+                ):
+                    migration_file = Path(__file__).parent / "migrations" / migration_name
+                    for statement in migration_file.read_text(encoding="utf-8").split(";"):
+                        if statement.strip():
+                            connection.execute(text(statement))
             else:
                 connection.execute(text(
                     "CREATE TABLE IF NOT EXISTS schema_migrations "
@@ -731,6 +850,10 @@ def initialize_database() -> None:
                     "price_currency": "VARCHAR(8)",
                     "price_updated_at": "DATETIME",
                     "metadata_source": "VARCHAR(30) NOT NULL DEFAULT 'catalog'",
+                    "language": "VARCHAR(80) NOT NULL DEFAULT 'Unknown'",
+                    "reading_access": "VARCHAR(30) NOT NULL DEFAULT 'Metadata Only'",
+                    "reading_url": "TEXT",
+                    "download_url": "TEXT",
                 }.items():
                     if name not in book_columns:
                         connection.execute(text(
@@ -739,6 +862,10 @@ def initialize_database() -> None:
                 connection.execute(text(
                     "INSERT OR IGNORE INTO schema_migrations(version) "
                     "VALUES ('001_activity_and_book_commerce')"
+                ))
+                connection.execute(text(
+                    "INSERT OR IGNORE INTO schema_migrations(version) "
+                    "VALUES ('002_digital_reading')"
                 ))
             connection.execute(text(
                 "CREATE INDEX IF NOT EXISTS ix_users_last_active_at ON users(last_active_at)"
@@ -1147,6 +1274,401 @@ def get_books(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
     return [serialize_book(book) for book in db.scalars(select(Book).order_by(Book.title)).all()]
 
 
+def get_owned_digital_book(book_id: str, user: User, db: Session) -> DigitalBook:
+    book = db.scalar(
+        select(DigitalBook).where(
+            DigitalBook.id == book_id,
+            DigitalBook.owner_user_id == user.id,
+        )
+    )
+    if not book:
+        raise HTTPException(status_code=404, detail="Digital book not found.")
+    return book
+
+
+def serialize_digital_book(book: DigitalBook, progress: ReadingProgress | None = None) -> dict[str, Any]:
+    return {
+        "id": book.id,
+        "title": book.title,
+        "author": book.author,
+        "language": book.language,
+        "format": book.format,
+        "file_name": book.file_name,
+        "file_size": book.file_size,
+        "created_at": book.created_at.isoformat(),
+        "position": progress.position if progress else "0",
+        "page_number": progress.page_number if progress else 1,
+        "progress_percent": progress.progress_percent if progress else 0,
+        "duration_seconds": progress.duration_seconds if progress else 0,
+        "last_opened_at": progress.last_opened_at.isoformat() if progress else None,
+    }
+
+
+@app.post("/api/digital-books/upload", status_code=201)
+async def upload_digital_book(
+    file: UploadFile = File(...),
+    title: str | None = Form(default=None, max_length=300),
+    author: str = Form(default="", max_length=300),
+    language: str = Form(default="Unknown", max_length=80),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    filename = Path(file.filename or "").name.strip()
+    extension = Path(filename).suffix.casefold()
+    if extension not in {".pdf", ".epub"}:
+        raise HTTPException(status_code=415, detail="Upload a PDF or EPUB file.")
+    content = await file.read(MAX_BOOK_UPLOAD_BYTES + 1)
+    if len(content) > MAX_BOOK_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Book files must be 25 MB or smaller.")
+    if extension == ".pdf":
+        if not content.startswith(b"%PDF-"):
+            raise HTTPException(status_code=415, detail="The uploaded file is not a valid PDF.")
+        book_format = "pdf"
+    else:
+        try:
+            with zipfile.ZipFile(BytesIO(content)) as archive:
+                entries = archive.infolist()
+                names = {entry.filename for entry in entries}
+                mimetype = archive.getinfo("mimetype")
+                container = archive.getinfo("META-INF/container.xml")
+                if (
+                    not entries
+                    or entries[0].filename != "mimetype"
+                    or mimetype.compress_type != zipfile.ZIP_STORED
+                    or mimetype.file_size != len(b"application/epub+zip")
+                    or archive.read("mimetype") != b"application/epub+zip"
+                    or container.file_size > 64 * 1024
+                ):
+                    raise ValueError("Invalid EPUB structure.")
+                container_xml = ET.fromstring(archive.read("META-INF/container.xml"))
+                rootfiles = container_xml.findall(".//{*}rootfile")
+                package_path = rootfiles[0].get("full-path") if rootfiles else None
+                if (
+                    not package_path
+                    or PurePosixPath(package_path).is_absolute()
+                    or ".." in PurePosixPath(package_path).parts
+                    or package_path not in names
+                    or not package_path.casefold().endswith(".opf")
+                ):
+                    raise ValueError("Invalid EPUB package path.")
+        except (KeyError, UnicodeDecodeError, ValueError, ET.ParseError, zipfile.BadZipFile) as exc:
+            raise HTTPException(status_code=415, detail="The uploaded file is not a valid EPUB.") from exc
+        book_format = "epub"
+    digital_book = DigitalBook(
+        owner_user_id=user.id,
+        title=(title or Path(filename).stem).strip() or Path(filename).stem,
+        author=author.strip(),
+        language=language.strip() or "Unknown",
+        format=book_format,
+        file_name=filename[:255],
+        file_size=len(content),
+        content=content,
+    )
+    db.add(digital_book)
+    db.commit()
+    db.refresh(digital_book)
+    return serialize_digital_book(digital_book)
+
+
+@app.get("/api/reading")
+def get_reading_library(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    rows = db.execute(
+        select(DigitalBook, ReadingProgress)
+        .outerjoin(
+            ReadingProgress,
+            (ReadingProgress.digital_book_id == DigitalBook.id)
+            & (ReadingProgress.user_id == user.id),
+        )
+        .where(DigitalBook.owner_user_id == user.id)
+        .order_by(ReadingProgress.last_opened_at.desc().nullslast(), DigitalBook.created_at.desc())
+    ).all()
+    return [serialize_digital_book(book, progress) for book, progress in rows]
+
+
+@app.get("/api/reading/history")
+def get_reading_history(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    rows = db.execute(
+        select(DigitalBook, ReadingProgress)
+        .join(ReadingProgress, ReadingProgress.digital_book_id == DigitalBook.id)
+        .where(
+            DigitalBook.owner_user_id == user.id,
+            ReadingProgress.user_id == user.id,
+        )
+        .order_by(ReadingProgress.last_opened_at.desc())
+        .limit(100)
+    ).all()
+    return [serialize_digital_book(book, progress) for book, progress in rows]
+
+
+@app.get("/api/digital-books/{book_id}")
+def get_digital_book(book_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    book = get_owned_digital_book(book_id, user, db)
+    progress = db.scalar(
+        select(ReadingProgress).where(
+            ReadingProgress.user_id == user.id,
+            ReadingProgress.digital_book_id == book.id,
+        )
+    )
+    return serialize_digital_book(book, progress)
+
+
+@app.get("/api/digital-books/{book_id}/content")
+def get_digital_book_content(
+    book_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    book = get_owned_digital_book(book_id, user, db)
+    media_type = "application/pdf" if book.format == "pdf" else "application/epub+zip"
+    safe_filename = re.sub(r"[^A-Za-z0-9._ -]", "_", book.file_name)
+    return Response(
+        content=book.content,
+        media_type=media_type,
+        headers={
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": f'inline; filename="{safe_filename}"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.put("/api/reading/{book_id}/progress")
+def save_reading_progress(
+    book_id: str,
+    payload: ReadingProgressPayload,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    book = get_owned_digital_book(book_id, user, db)
+    progress = db.scalar(
+        select(ReadingProgress).where(
+            ReadingProgress.user_id == user.id,
+            ReadingProgress.digital_book_id == book.id,
+        )
+    )
+    now = datetime.now(timezone.utc)
+    if not progress:
+        progress = ReadingProgress(user_id=user.id, digital_book_id=book.id)
+        db.add(progress)
+    progress.position = payload.position
+    progress.page_number = payload.page_number
+    progress.progress_percent = payload.progress_percent
+    progress.duration_seconds = (progress.duration_seconds or 0) + payload.duration_seconds
+    progress.last_opened_at = now
+    db.commit()
+    return serialize_digital_book(book, progress)
+
+
+@app.post("/api/reading/{book_id}/sessions", status_code=201)
+def start_reading_session(
+    book_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    book = get_owned_digital_book(book_id, user, db)
+    now = datetime.now(timezone.utc)
+    progress = db.scalar(
+        select(ReadingProgress).where(
+            ReadingProgress.user_id == user.id,
+            ReadingProgress.digital_book_id == book.id,
+        )
+    )
+    if not progress:
+        progress = ReadingProgress(
+            user_id=user.id,
+            digital_book_id=book.id,
+            position="0",
+            page_number=1,
+            progress_percent=0,
+            duration_seconds=0,
+            last_opened_at=now,
+        )
+        db.add(progress)
+    else:
+        progress.last_opened_at = now
+    session = ReadingSession(user_id=user.id, digital_book_id=book.id, started_at=now)
+    db.add(session)
+    db.commit()
+    return {"id": session.id, "started_at": session.started_at.isoformat()}
+
+
+@app.patch("/api/reading/sessions/{session_id}")
+def finish_reading_session(
+    session_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, int]:
+    session = db.scalar(
+        select(ReadingSession).where(
+            ReadingSession.id == session_id,
+            ReadingSession.user_id == user.id,
+        )
+    )
+    if not session:
+        raise HTTPException(status_code=404, detail="Reading session not found.")
+    if session.ended_at is not None:
+        raise HTTPException(status_code=409, detail="This reading session has already ended.")
+    now = datetime.now(timezone.utc)
+    started_at = as_utc(session.started_at) or now
+    duration_seconds = min(12 * 60 * 60, max(0, int((now - started_at).total_seconds())))
+    session.ended_at = now
+    session.duration_seconds = duration_seconds
+    progress = db.scalar(
+        select(ReadingProgress).where(
+            ReadingProgress.user_id == user.id,
+            ReadingProgress.digital_book_id == session.digital_book_id,
+        )
+    )
+    if progress:
+        progress.duration_seconds = (progress.duration_seconds or 0) + duration_seconds
+    db.commit()
+    return {"duration_seconds": session.duration_seconds}
+
+
+@app.get("/api/digital-books/{book_id}/bookmarks")
+def get_reading_bookmarks(
+    book_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict[str, Any]]:
+    book = get_owned_digital_book(book_id, user, db)
+    bookmarks = db.scalars(
+        select(ReadingBookmark)
+        .where(ReadingBookmark.user_id == user.id, ReadingBookmark.digital_book_id == book.id)
+        .order_by(ReadingBookmark.created_at.desc())
+    ).all()
+    return [{
+        "id": item.id,
+        "position": item.position,
+        "page_number": item.page_number,
+        "excerpt": item.excerpt,
+        "created_at": item.created_at.isoformat(),
+    } for item in bookmarks]
+
+
+@app.get("/api/bookmarks")
+def get_all_reading_bookmarks(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict[str, Any]]:
+    rows = db.execute(
+        select(ReadingBookmark, DigitalBook)
+        .join(DigitalBook, DigitalBook.id == ReadingBookmark.digital_book_id)
+        .where(
+            ReadingBookmark.user_id == user.id,
+            DigitalBook.owner_user_id == user.id,
+        )
+        .order_by(ReadingBookmark.created_at.desc())
+    ).all()
+    return [{
+        "id": item.id,
+        "digital_book_id": book.id,
+        "title": book.title,
+        "position": item.position,
+        "page_number": item.page_number,
+        "excerpt": item.excerpt,
+        "created_at": item.created_at.isoformat(),
+    } for item, book in rows]
+
+
+@app.post("/api/digital-books/{book_id}/bookmarks", status_code=201)
+def add_reading_bookmark(
+    book_id: str,
+    payload: BookmarkPayload,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    book = get_owned_digital_book(book_id, user, db)
+    bookmark = ReadingBookmark(
+        user_id=user.id,
+        digital_book_id=book.id,
+        position=payload.position,
+        page_number=payload.page_number,
+        excerpt=payload.excerpt,
+    )
+    db.add(bookmark)
+    db.commit()
+    db.refresh(bookmark)
+    return {
+        "id": bookmark.id,
+        "position": bookmark.position,
+        "page_number": bookmark.page_number,
+        "excerpt": bookmark.excerpt,
+        "created_at": bookmark.created_at.isoformat(),
+    }
+
+
+@app.delete("/api/bookmarks/{bookmark_id}")
+def delete_reading_bookmark(
+    bookmark_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    bookmark = db.scalar(
+        select(ReadingBookmark).where(
+            ReadingBookmark.id == bookmark_id,
+            ReadingBookmark.user_id == user.id,
+        )
+    )
+    if not bookmark:
+        raise HTTPException(status_code=404, detail="Bookmark not found.")
+    db.delete(bookmark)
+    db.commit()
+    return {"status": "removed"}
+
+
+@app.delete("/api/digital-books/{book_id}")
+def delete_digital_book(
+    book_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    book = get_owned_digital_book(book_id, user, db)
+    for model in (ReadingProgress, ReadingSession, ReadingBookmark):
+        db.execute(delete(model).where(model.digital_book_id == book.id, model.user_id == user.id))
+    db.delete(book)
+    db.commit()
+    return {"status": "removed"}
+
+
+@app.post("/api/ai/translate")
+async def translate_reading_selection(
+    payload: TranslationPayload,
+    _user: User = Depends(get_current_user),
+) -> dict[str, str]:
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise HTTPException(status_code=503, detail="AI translation is not configured on this server.")
+    task = (
+        f"Translate the reader-selected excerpt into {payload.target_language}. "
+        "Return only the translation, preserving names and meaning."
+        if payload.task == "translate"
+        else f"Explain the meaning of this reader-selected text in {payload.target_language}. Be concise."
+    )
+    try:
+        async with httpx.AsyncClient(timeout=45) as client:
+            response = await client.post(
+                "https://api.openai.com/v1/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json={
+                    "model": os.getenv("OPENAI_CHAT_MODEL", "gpt-4o-mini"),
+                    "messages": [
+                        {"role": "system", "content": "Help with only the short passage selected by the reader. Never continue, reproduce, or infer the rest of a book."},
+                        {"role": "user", "content": f"{task}\n\n{payload.text}"},
+                    ],
+                    "temperature": 0.2,
+                },
+            )
+            response.raise_for_status()
+            result = response.json()["choices"][0]["message"]["content"]
+    except (httpx.HTTPError, KeyError, IndexError, TypeError) as exc:
+        logger.exception("Reading translation request failed")
+        raise HTTPException(status_code=502, detail="AI translation is temporarily unavailable.") from exc
+    if not isinstance(result, str) or not result.strip():
+        raise HTTPException(status_code=502, detail="The translation service returned an empty response.")
+    return {"original": payload.text, "result": result.strip(), "target_language": payload.target_language}
+
+
 def _is_user_active(user: User, now: datetime) -> bool:
     last_active = as_utc(user.last_active_at)
     return bool(
@@ -1296,6 +1818,7 @@ async def search_books(
     q: str = Query(default="", max_length=200),
     isbn: str | None = Query(default=None, max_length=20),
     genre: str | None = Query(default=None, max_length=120),
+    language: str | None = Query(default=None, max_length=80),
     limit: int = Query(default=30, ge=1, le=40),
     db: Session = Depends(get_db),
 ) -> list[dict[str, Any]]:
@@ -1305,6 +1828,7 @@ async def search_books(
     if len(normalized_isbn) not in (10, 13):
         normalized_isbn = ""
     selected_genre = (genre or "").strip()
+    selected_language = (language or "").strip()
     conditions = []
     if query:
         term = f"%{query}%"
@@ -1315,6 +1839,8 @@ async def search_books(
         )
     if selected_genre:
         conditions.append(Book.genre.ilike(f"%{selected_genre}%"))
+    if selected_language:
+        conditions.append(Book.language.ilike(selected_language))
     if normalized_isbn:
         conditions.append(Book.isbn.ilike(f"%{normalized_isbn}%"))
     local_books = db.scalars(
@@ -1322,7 +1848,7 @@ async def search_books(
         if conditions else select(Book).order_by(Book.title).limit(limit)
     ).all()
 
-    if not query and not selected_genre and not normalized_isbn:
+    if not query and not selected_genre and not normalized_isbn and not selected_language:
         return [serialize_book(book) for book in local_books]
 
     google_query = (
@@ -1332,8 +1858,20 @@ async def search_books(
     )
     open_library_params: dict[str, str | int] = {
         "limit": min(limit, 20),
-        "fields": "key,title,author_name,author_key,isbn,cover_i,first_publish_year,edition_key,edition_count,subject,first_sentence,description,publisher",
+        "fields": "key,title,author_name,author_key,isbn,cover_i,first_publish_year,edition_key,edition_count,subject,first_sentence,description,publisher,language,ebook_access",
     }
+    language_codes = {
+        "English": ("en", "eng"), "Kannada": ("kn", "kan"), "Hindi": ("hi", "hin"),
+        "Malayalam": ("ml", "mal"), "Tamil": ("ta", "tam"), "Telugu": ("te", "tel"),
+        "Sanskrit": ("sa", "san"), "Bengali": ("bn", "ben"), "Marathi": ("mr", "mar"),
+        "Gujarati": ("gu", "guj"), "Punjabi": ("pa", "pan"), "Urdu": ("ur", "urd"),
+        "French": ("fr", "fre"), "German": ("de", "ger"), "Spanish": ("es", "spa"),
+        "Japanese": ("ja", "jpn"), "Chinese": ("zh", "chi"),
+    }
+    language_pair = next(
+        (codes for name, codes in language_codes.items() if name.casefold() == selected_language.casefold()),
+        None,
+    )
     if normalized_isbn:
         open_library_params["isbn"] = normalized_isbn
     elif selected_genre and not query:
@@ -1342,9 +1880,13 @@ async def search_books(
         open_library_params["q"] = query
         if selected_genre:
             open_library_params["subject"] = selected_genre
+    if language_pair:
+        open_library_params["language"] = language_pair[1]
 
     async def google_results(client: httpx.AsyncClient) -> list[dict[str, Any]]:
         params: dict[str, str | int] = {"q": google_query, "maxResults": min(limit, 20)}
+        if language_pair:
+            params["langRestrict"] = language_pair[0]
         google_key = os.getenv("GOOGLE_BOOKS_API_KEY")
         if google_key:
             params["key"] = google_key
@@ -1361,25 +1903,68 @@ async def search_books(
         docs = response.json().get("docs", [])
         return [item for item in docs if isinstance(item, dict)]
 
+    async def gutenberg_results(client: httpx.AsyncClient) -> list[dict[str, Any]]:
+        params: dict[str, str | int] = {"search": query, "page_size": min(limit, 20)}
+        if language_pair:
+            params["languages"] = language_pair[0]
+        if selected_genre:
+            params["topic"] = selected_genre
+        response = await client.get("https://gutendex.com/books/", params=params)
+        response.raise_for_status()
+        books = response.json().get("results", [])
+        return [item for item in books if isinstance(item, dict)]
+
+    async def internet_archive_results(client: httpx.AsyncClient) -> list[dict[str, Any]]:
+        terms = ['mediatype:texts']
+        if query:
+            safe_query = query.replace('"', "").strip()
+            if safe_query:
+                terms.append(f'(title:"{safe_query}" OR creator:"{safe_query}")')
+        if language_pair:
+            terms.append(f"language:{language_pair[1]}")
+        if selected_genre:
+            terms.append(f'subject:"{selected_genre.replace(chr(34), "")}"')
+        params: dict[str, str | int] = {
+            "q": " AND ".join(terms),
+            "fl[]": "identifier,title,creator,language,description,subject",
+            "rows": min(limit, 20),
+            "output": "json",
+        }
+        response = await client.get("https://archive.org/advancedsearch.php", params=params)
+        response.raise_for_status()
+        docs = response.json().get("response", {}).get("docs", [])
+        return [item for item in docs if isinstance(item, dict)]
+
     source_results: list[dict[str, Any]] = []
     source_failures = 0
     async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
         gathered = await asyncio.gather(
             google_results(client),
             open_library_results(client),
+            gutenberg_results(client),
+            internet_archive_results(client),
             return_exceptions=True,
         )
-    for source_name, result in zip(("Google Books", "Open Library"), gathered):
+    normalizers = (
+        ("Google Books", _normalize_google_book),
+        ("Open Library", _normalize_open_library_book),
+        ("Project Gutenberg", _normalize_gutenberg_book),
+        ("Internet Archive", _normalize_internet_archive_book),
+    )
+    for (source_name, normalizer), result in zip(normalizers, gathered):
         if isinstance(result, BaseException):
             source_failures += 1
             logger.warning("%s search failed: %s", source_name, result)
             continue
-        if source_name == "Google Books":
-            source_results.extend(_normalize_google_book(item) for item in result)
-        else:
-            source_results.extend(_normalize_open_library_book(item) for item in result)
+        source_results.extend(normalizer(item) for item in result)
 
-    if source_failures == 2 and not local_books:
+    if selected_language:
+        source_results = [
+            item for item in source_results
+            if str(item.get("language", "Unknown")).casefold() == selected_language.casefold()
+        ]
+
+    if source_failures == len(normalizers) and not local_books:
         raise HTTPException(status_code=502, detail="Book search providers are temporarily unavailable.")
 
     all_books = db.scalars(select(Book)).all()
@@ -1407,6 +1992,7 @@ async def search_books(
                 "description", "cover", "publisher", "publication_year", "isbn",
                 "average_rating", "ratings_count", "editions", "retailer_name",
                 "retailer_url", "price_amount", "price_currency", "price_updated_at",
+                "language", "reading_access", "reading_url", "download_url",
             ):
                 value = metadata.get(field)
                 if value not in (None, "", []):
@@ -1461,6 +2047,17 @@ def _normalize_google_book(item: dict[str, Any]) -> dict[str, Any]:
     cover = image_links.get("thumbnail") or image_links.get("smallThumbnail") or ""
     if cover.startswith("http://"):
         cover = "https://" + cover[7:]
+    access = item.get("accessInfo") or {}
+    viewability = access.get("viewability")
+    reading_url = access.get("webReaderLink") or info.get("previewLink")
+    reading_access = (
+        "Read Online" if viewability == "ALL_PAGES" and reading_url
+        else "Read Preview" if viewability in {"PARTIAL", "ALL_PAGES", "EMBEDDED"} and reading_url
+        else "Download Available" if (access.get("pdf") or {}).get("isAvailable") or (access.get("epub") or {}).get("isAvailable")
+        else "External Access" if reading_url
+        else "Metadata Only"
+    )
+    download = access.get("epub") or access.get("pdf") or {}
     return {
         "id": f"google_{item.get('id') or uuid4().hex}",
         "title": title[:300],
@@ -1484,6 +2081,10 @@ def _normalize_google_book(item: dict[str, Any]) -> dict[str, Any]:
         "price_currency": price.get("currencyCode") if price_is_valid else None,
         "price_updated_at": datetime.now(timezone.utc) if price_is_valid else None,
         "metadata_source": "google_books",
+        "language": language_name(info.get("language")),
+        "reading_access": reading_access,
+        "reading_url": reading_url,
+        "download_url": download.get("downloadLink") if download.get("isAvailable") else None,
     }
 
 
@@ -1499,6 +2100,9 @@ def _normalize_open_library_book(item: dict[str, Any]) -> dict[str, Any]:
     subjects = item.get("subject") or []
     publisher = item.get("publisher") or []
     work_id = str(item.get("key") or uuid4().hex).strip("/").replace("/", "_")
+    ebook_access = str(item.get("ebook_access") or "").casefold()
+    access = "Read Online" if ebook_access == "public" else "External Access" if ebook_access in {"borrowable", "printdisabled"} else "Metadata Only"
+    work_url = f"https://openlibrary.org/{str(item.get('key') or '').lstrip('/')}" if item.get("key") else None
     return {
         "id": f"openlibrary_{work_id}",
         "title": title[:300],
@@ -1521,6 +2125,88 @@ def _normalize_open_library_book(item: dict[str, Any]) -> dict[str, Any]:
         "price_currency": None,
         "price_updated_at": None,
         "metadata_source": "open_library",
+        "language": language_name(item.get("language")),
+        "reading_access": access,
+        "reading_url": work_url if ebook_access in {"public", "borrowable", "printdisabled"} else None,
+        "download_url": None,
+    }
+
+
+def _normalize_gutenberg_book(item: dict[str, Any]) -> dict[str, Any]:
+    formats = item.get("formats") or {}
+    html_url = next(
+        (value for key, value in formats.items() if key.startswith("text/html") and isinstance(value, str)),
+        None,
+    )
+    epub_url = next(
+        (value for key, value in formats.items() if "epub" in key.casefold() and isinstance(value, str)),
+        None,
+    )
+    pdf_url = next(
+        (value for key, value in formats.items() if key.startswith("application/pdf") and isinstance(value, str)),
+        None,
+    )
+    authors = item.get("authors") or []
+    subjects = item.get("subjects") or []
+    languages = item.get("languages") or []
+    book_id = str(item.get("id") or uuid4().hex)
+    return {
+        "id": f"gutenberg_{book_id}"[:64],
+        "title": str(item.get("title") or "").strip()[:300],
+        "author": ", ".join(str(author.get("name", "")) for author in authors if isinstance(author, dict))[:300],
+        "genre": str(subjects[0] if subjects else "Uncategorized")[:120],
+        "description": "",
+        "cover": str(formats.get("image/jpeg") or ""),
+        "publisher": "Project Gutenberg",
+        "publication_year": None,
+        "isbn": None,
+        "average_rating": None,
+        "ratings_count": None,
+        "editions": [],
+        "retailer_name": None,
+        "retailer_url": None,
+        "price_amount": None,
+        "price_currency": None,
+        "price_updated_at": None,
+        "metadata_source": "project_gutenberg",
+        "language": language_name(languages),
+        "reading_access": "Read Online" if html_url else "Download Available" if epub_url or pdf_url else "Metadata Only",
+        "reading_url": html_url,
+        "download_url": epub_url or pdf_url,
+    }
+
+
+def _normalize_internet_archive_book(item: dict[str, Any]) -> dict[str, Any]:
+    identifier = str(item.get("identifier") or "").strip()
+    language = language_name(item.get("language"))
+    creator = item.get("creator") or ""
+    if isinstance(creator, list):
+        creator = ", ".join(str(name) for name in creator)
+    subjects = item.get("subject") or []
+    genre = str(subjects[0] if isinstance(subjects, list) and subjects else subjects or "Internet Archive")
+    return {
+        "id": f"archive_{normalized_title_for_search(identifier)[:56] or uuid4().hex}",
+        "title": str(item.get("title") or "").strip()[:300],
+        "author": str(creator)[:300],
+        "genre": genre[:120],
+        "description": str(item.get("description") or "")[:5000],
+        "cover": f"https://archive.org/services/img/{identifier}" if identifier else "",
+        "publisher": "Internet Archive",
+        "publication_year": None,
+        "isbn": None,
+        "average_rating": None,
+        "ratings_count": None,
+        "editions": [],
+        "retailer_name": None,
+        "retailer_url": None,
+        "price_amount": None,
+        "price_currency": None,
+        "price_updated_at": None,
+        "metadata_source": "internet_archive",
+        "language": language,
+        "reading_access": "External Access",
+        "reading_url": f"https://archive.org/details/{identifier}" if identifier else None,
+        "download_url": None,
     }
 
 
@@ -1530,6 +2216,147 @@ def get_book(book_id: str, db: Session = Depends(get_db)) -> dict[str, Any]:
     if not book:
         raise HTTPException(status_code=404, detail="Book not found")
     return serialize_book(book)
+
+
+def recommendation_books_by_isbn(db: Session) -> dict[str, Book]:
+    books = db.scalars(
+        select(Book).where(Book.isbn.is_not(None)).order_by(Book.title, Book.id)
+    ).all()
+    by_isbn: dict[str, Book] = {}
+    for book in books:
+        normalized_isbn = normalize_isbn(book.isbn)
+        if normalized_isbn:
+            by_isbn.setdefault(normalized_isbn, book)
+    return by_isbn
+
+
+def load_dataset_recommendation_model() -> dict[str, Any]:
+    try:
+        return load_model()
+    except (OSError, ValueError) as exc:
+        logger.exception("Dataset recommendation model could not be loaded")
+        raise HTTPException(
+            status_code=503,
+            detail="Dataset recommendations are temporarily unavailable because the model is missing or invalid.",
+        ) from exc
+
+
+def serialize_dataset_recommendation(
+    book: Book,
+    reason: str,
+    recommendation_score: float | None = None,
+) -> dict[str, Any]:
+    result = serialize_book(book)
+    result["recommendation_reason"] = reason
+    result["recommendation_score"] = (
+        round(recommendation_score, 4)
+        if recommendation_score is not None
+        else None
+    )
+    return result
+
+
+@app.get("/api/recommendations/personalized")
+def personalized_dataset_recommendations(
+    limit: int = Query(default=10, ge=1, le=50),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    model = load_dataset_recommendation_model()
+    catalog = recommendation_books_by_isbn(db)
+    library_books = db.scalars(
+        select(Book)
+        .join(UserLibrary, UserLibrary.book_id == Book.id)
+        .where(UserLibrary.user_id == user.id)
+    ).all()
+    favourite_books = db.scalars(
+        select(Book)
+        .join(FavouriteBook, FavouriteBook.book_id == Book.id)
+        .where(FavouriteBook.user_id == user.id)
+    ).all()
+    seed_books = {book.id: book for book in [*library_books, *favourite_books]}
+    seed_isbns = {
+        normalize_isbn(book.isbn)
+        for book in seed_books.values()
+        if normalize_isbn(book.isbn)
+    }
+    excluded_book_ids = set(seed_books)
+
+    personalized = rank_personalized(seed_isbns, model, len(model["books"]))
+    recommendations = [
+        serialize_dataset_recommendation(
+            catalog[isbn],
+            "Similar to books in your library, based on the trained item-similarity model.",
+            score,
+        )
+        for isbn, score in personalized
+        if isbn in catalog and catalog[isbn].id not in excluded_book_ids
+    ][:limit]
+
+    source = "item_based"
+    fallback = False
+    message = "Recommendations are based on books in your library."
+    if not recommendations:
+        source = "popular"
+        fallback = True
+        message = (
+            "No matching item-based recommendations were available. "
+            "Showing popular dataset books present in the catalogue."
+        )
+        recommendations = [
+            serialize_dataset_recommendation(
+                catalog[isbn],
+                "Popular in the Book-Crossing training data.",
+            )
+            for isbn in rank_popular(model, len(model["books"]))
+            if isbn in catalog and catalog[isbn].id not in excluded_book_ids
+        ][:limit]
+        if not recommendations:
+            message = (
+                "No unseen dataset books with matching ISBNs are currently "
+                "available in the catalogue."
+            )
+
+    return {
+        "source": source,
+        "fallback": fallback,
+        "message": message,
+        "recommendations": recommendations,
+    }
+
+
+@app.get("/api/recommendations/popular")
+def popular_dataset_recommendations(
+    limit: int = Query(default=10, ge=1, le=50),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    model = load_dataset_recommendation_model()
+    catalog = recommendation_books_by_isbn(db)
+    excluded_book_ids = set(db.scalars(
+        select(UserLibrary.book_id).where(UserLibrary.user_id == user.id)
+    ).all())
+    excluded_book_ids.update(db.scalars(
+        select(FavouriteBook.book_id).where(FavouriteBook.user_id == user.id)
+    ).all())
+    recommendations = [
+        serialize_dataset_recommendation(
+            catalog[isbn],
+            "Popular in the Book-Crossing training data.",
+        )
+        for isbn in rank_popular(model, len(model["books"]))
+        if isbn in catalog and catalog[isbn].id not in excluded_book_ids
+    ][:limit]
+    return {
+        "source": "popular",
+        "fallback": False,
+        "message": (
+            "Popular books from the training dataset that are present in the catalogue."
+            if recommendations
+            else "No dataset books with matching ISBNs are currently present in the catalogue."
+        ),
+        "recommendations": recommendations,
+    }
 
 
 @app.post("/api/recommendations/generate")

@@ -30,7 +30,7 @@ import {
   UploadCloud,
   X,
 } from 'lucide-react'
-import { createContext, useContext, useEffect, useRef, useState, type ChangeEvent, type Dispatch, type DragEvent, type FormEvent, type ReactNode, type SetStateAction } from 'react'
+import { createContext, lazy, Suspense, useContext, useEffect, useRef, useState, type ChangeEvent, type CSSProperties, type Dispatch, type DragEvent, type FormEvent, type ReactNode, type SetStateAction } from 'react'
 import {
   BrowserRouter,
   Navigate,
@@ -55,11 +55,21 @@ import {
   type VerificationResponse,
 } from './api'
 import { books, genreChips, type Book } from './data/mockData'
+const BookmarksPage = lazy(async () => ({ default: (await import('./ReadingPages')).BookmarksPage }))
+const DiscoverBooksPage = lazy(async () => ({ default: (await import('./ReadingPages')).DiscoverBooksPage }))
+const LanguageExplorerPage = lazy(async () => ({ default: (await import('./ReadingPages')).LanguageExplorerPage }))
+const MyReadingPage = lazy(async () => ({ default: (await import('./ReadingPages')).MyReadingPage }))
+const ReaderPage = lazy(async () => ({ default: (await import('./ReadingPages')).ReaderPage }))
 
 const sidebarItems = [
   { label: 'Home', path: '/dashboard', icon: Sparkles },
   { label: 'Scan Bookshelf', path: '/scanner', icon: Camera },
-  { label: 'Discover Books', path: '/results', icon: Compass },
+  { label: 'Discover Books', path: '/discover', icon: Compass },
+  { label: 'Read Online', path: '/read-online', icon: BookOpenText },
+  { label: 'My Reading', path: '/my-reading', icon: Library },
+  { label: 'Language Explorer', path: '/languages', icon: Compass },
+  { label: 'Bookmarks', path: '/bookmarks', icon: Bookmark },
+  { label: 'Scan Results', path: '/results', icon: Search },
   { label: 'Recommendations', path: '/recommendations', icon: Sparkles },
   { label: 'AI Book Assistant', path: '/assistant', icon: Bot },
   { label: 'My Library', path: '/library', icon: Library },
@@ -130,6 +140,22 @@ function mapApiBook(book: ApiBook): Book {
     priceUpdatedAt: book.price_updated_at,
     metadataSource: book.metadata_source,
   }
+}
+
+function BookCover({ src, alt, className, style }: { src: string | null | undefined; alt: string; className: string; style?: CSSProperties }) {
+  if (src?.trim()) return <img src={src} alt={alt} className={className} style={style} />
+
+  return (
+    <div
+      role={alt ? 'img' : undefined}
+      aria-label={alt || undefined}
+      aria-hidden={alt ? undefined : true}
+      className={`flex items-center justify-center bg-[#edf6ef] text-[#397B5C] ${className}`}
+      style={style}
+    >
+      <BookOpenText className="h-7 w-7" />
+    </div>
+  )
 }
 
 const AdminRoleContext = createContext(false)
@@ -312,6 +338,7 @@ function AppRouter() {
   return (
     <>
       <AdminRoleContext.Provider value={currentUser?.role === 'admin'}>
+      <Suspense fallback={<div role="status" className="p-6 text-sm text-[#597162]">Loading digital reading…</div>}>
       <Routes>
         <Route path="/" element={<Navigate to={loggedIn ? '/dashboard' : '/login'} replace />} />
         <Route path="/login" element={<LoginPage onLogin={handleLogin} />} />
@@ -322,6 +349,12 @@ function AppRouter() {
         <Route path="/dashboard" element={<ProtectedRoute isAuthenticated={loggedIn}><DashboardPage onLogout={handleLogout} favoriteIds={favorites} libraryCount={library.length} toggleFavorite={toggleFavorite} addToLibrary={addToLibrary} userName={currentUser?.full_name} /></ProtectedRoute>} />
         <Route path="/scanner" element={<ProtectedRoute isAuthenticated={loggedIn}><ScannerPage onLogout={handleLogout} onScanComplete={handleScanComplete} /></ProtectedRoute>} />
         <Route path="/results" element={<ProtectedRoute isAuthenticated={loggedIn}><ResultsPage onLogout={handleLogout} favoriteIds={favorites} toggleFavorite={toggleFavorite} addToLibrary={addToLibrary} scanResult={scanResult} /></ProtectedRoute>} />
+        <Route path="/discover" element={<ProtectedRoute isAuthenticated={loggedIn}><AppShell pageTitle="Discover Books" subtitle="Explore trusted catalogues" onLogout={handleLogout}><DiscoverBooksPage /></AppShell></ProtectedRoute>} />
+        <Route path="/read-online" element={<ProtectedRoute isAuthenticated={loggedIn}><AppShell pageTitle="Read Online" subtitle="Available reading and previews" onLogout={handleLogout}><DiscoverBooksPage readableOnly /></AppShell></ProtectedRoute>} />
+        <Route path="/languages" element={<ProtectedRoute isAuthenticated={loggedIn}><AppShell pageTitle="Language Explorer" subtitle="Stories across languages" onLogout={handleLogout}><LanguageExplorerPage /></AppShell></ProtectedRoute>} />
+        <Route path="/my-reading" element={<ProtectedRoute isAuthenticated={loggedIn}><AppShell pageTitle="My Reading" subtitle="Your private reading shelf" onLogout={handleLogout}><MyReadingPage /></AppShell></ProtectedRoute>} />
+        <Route path="/reader/:id" element={<ProtectedRoute isAuthenticated={loggedIn}><AppShell pageTitle="Ebook Reader" subtitle="Your reading space" onLogout={handleLogout}><ReaderPage /></AppShell></ProtectedRoute>} />
+        <Route path="/bookmarks" element={<ProtectedRoute isAuthenticated={loggedIn}><AppShell pageTitle="Bookmarks" subtitle="Saved passages and pages" onLogout={handleLogout}><BookmarksPage /></AppShell></ProtectedRoute>} />
         <Route path="/recommendations" element={<ProtectedRoute isAuthenticated={loggedIn}><RecommendationsPage onLogout={handleLogout} favoriteIds={favorites} toggleFavorite={toggleFavorite} addToLibrary={addToLibrary} addToCart={addToCart} /></ProtectedRoute>} />
         <Route path="/library" element={<ProtectedRoute isAuthenticated={loggedIn}><LibraryPage onLogout={handleLogout} library={library} favoriteIds={favorites} toggleFavorite={toggleFavorite} addToLibrary={addToLibrary} updateStatus={updateLibraryStatus} /></ProtectedRoute>} />
         <Route path="/settings" element={<ProtectedRoute isAuthenticated={loggedIn}><SettingsPage onLogout={handleLogout} user={currentUser} selectedGenres={selectedGenres} setSelectedGenres={setSelectedGenres} /></ProtectedRoute>} />
@@ -337,6 +370,7 @@ function AppRouter() {
         <Route path="/book/:id" element={<ProtectedRoute isAuthenticated={loggedIn}><BookDetailsPage onLogout={handleLogout} favoriteIds={favorites} toggleFavorite={toggleFavorite} addToLibrary={addToLibrary} addToCart={addToCart} /></ProtectedRoute>} />
         <Route path="*" element={<Navigate to={loggedIn ? '/dashboard' : '/login'} replace />} />
       </Routes>
+      </Suspense>
       </AdminRoleContext.Provider>
       {notice && <div role="status" className="fixed bottom-5 right-5 z-50 max-w-sm rounded-2xl border border-white/50 bg-[#28634C] px-5 py-3 text-sm text-white shadow-xl">{notice}<button onClick={() => setNotice('')} className="ml-3 font-semibold">×</button></div>}
     </>
@@ -557,7 +591,7 @@ function LoginPage({ onLogin }: { onLogin: (token: string, user: AuthUser) => vo
             <div className="absolute bottom-3 left-[9%] right-[9%] h-2 rounded-full bg-gradient-to-r from-[#9d6d3e] via-[#d2a35d] to-[#99663b] shadow-[0_5px_8px_rgba(78,56,33,0.2)]" />
             {books.slice(0, 5).map((book, index) => (
               <div key={book.id} className="relative mx-1 flex w-[15%] max-w-[70px] items-end">
-                <img
+                <BookCover
                   src={book.cover}
                   alt=""
                   className="w-full rounded-t-[5px] border border-white/70 object-cover shadow-[0_8px_14px_rgba(32,53,43,0.18)]"
@@ -693,7 +727,7 @@ function RegisterPage() {
             <h3 className="mt-2 text-3xl font-semibold leading-tight text-[#20352B]">Find stories worth discovering.</h3>
             <p className="mt-3 text-sm leading-6 text-[#597162]">Build your reading profile and let your bookshelf inspire your next favourite read.</p>
             <div className="mt-8 flex h-36 items-end justify-center gap-2 rounded-[24px] border border-white/65 bg-white/35 px-5 pb-4 shadow-sm">
-              {[books[1], books[2], books[0], books[4], books[3]].map((book, index) => <img key={book.id} src={book.cover} alt="" className="w-12 rounded-t-md border border-white/70 object-cover shadow-md" style={{ height: `${74 + index % 3 * 16}px` }} />)}
+              {[books[1], books[2], books[0], books[4], books[3]].map((book, index) => <BookCover key={book.id} src={book.cover} alt="" className="w-12 rounded-t-md border border-white/70 object-cover shadow-md" style={{ height: `${74 + index % 3 * 16}px` }} />)}
             </div>
           </div>
         </div>
@@ -988,7 +1022,7 @@ function OnboardingPage({ selectedGenres, setSelectedGenres }: { selectedGenres:
           <h3 className="mt-2 text-3xl font-semibold leading-tight text-[#20352B]">Every reader has a story.</h3>
           <p className="mt-3 text-sm leading-6 text-[#597162]">Choose the genres and authors you love to make your recommendations feel personal.</p>
           <div className="mt-8 flex h-36 items-end justify-center gap-2 rounded-[24px] border border-white/65 bg-white/35 px-5 pb-4 shadow-sm">
-            {[books[1], books[2], books[0], books[4], books[3]].map((book, index) => <img key={book.id} src={book.cover} alt="" className="w-12 rounded-t-md border border-white/70 object-cover shadow-md" style={{ height: `${74 + index % 3 * 16}px` }} />)}
+            {[books[1], books[2], books[0], books[4], books[3]].map((book, index) => <BookCover key={book.id} src={book.cover} alt="" className="w-12 rounded-t-md border border-white/70 object-cover shadow-md" style={{ height: `${74 + index % 3 * 16}px` }} />)}
           </div>
         </div>
       </div>
@@ -1117,7 +1151,7 @@ function DashboardPage({ onLogout, favoriteIds, libraryCount, toggleFavorite, ad
           </div>
           <div aria-hidden="true" className="relative hidden h-36 items-end justify-center gap-2 sm:flex">
             <div className="absolute bottom-1 h-3 w-56 rounded-full bg-[#a9793e]/80 shadow-md" />
-            {books.slice(0, 4).map((book, index) => <img key={book.id} src={book.cover} alt="" className="relative z-10 h-24 w-16 rounded-t-md border border-white/60 object-cover shadow-md" style={{ height: `${96 + (index % 2) * 20}px` }} />)}
+            {books.slice(0, 4).map((book, index) => <BookCover key={book.id} src={book.cover} alt="" className="relative z-10 h-24 w-16 rounded-t-md border border-white/60 object-cover shadow-md" style={{ height: `${96 + (index % 2) * 20}px` }} />)}
             <div className="absolute bottom-4 right-5 h-24 w-1 rounded-full bg-[#b48148]" />
           </div>
         </motion.section>
@@ -1134,7 +1168,7 @@ function DashboardPage({ onLogout, favoriteIds, libraryCount, toggleFavorite, ad
           <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
             {recommended.slice(0, 4).map(({ book, score }) => {
               const active = favoriteIds.includes(book.id)
-              return <article key={book.id} className="flex gap-2 rounded-[15px] border border-white/75 bg-white/45 p-2"><button type="button" onClick={() => navigate(`/book/${book.id}`)} className="shrink-0"><img src={book.cover} alt={book.title} className="h-24 w-16 rounded-lg object-cover" /></button><div className="flex min-w-0 flex-1 flex-col"><span className="text-[8px] uppercase tracking-[0.12em] text-[#718477]">{book.genre}</span><h5 className="mt-1 line-clamp-2 text-[11px] font-semibold leading-4 text-[#20352B]">{book.title}</h5><p className="mt-0.5 truncate text-[9px] text-[#597162]">{book.author}</p><div className="mt-auto flex items-center justify-between pt-2"><span className="text-[9px] font-semibold text-[#28634C]">{score}% match</span><button type="button" onClick={() => active ? navigate('/favourites') : toggleFavorite(book.id)} aria-label={`${active ? 'Open' : 'Add'} ${book.title} favourite`} className="text-[#28634C]"><Heart className={`h-3.5 w-3.5 ${active ? 'fill-current' : ''}`} /></button></div><button type="button" onClick={() => addToLibrary(book.id)} className="mt-1 rounded-full bg-[#28634C] px-2 py-1 text-[9px] font-semibold text-white">Save to library</button></div></article>
+              return <article key={book.id} className="flex gap-2 rounded-[15px] border border-white/75 bg-white/45 p-2"><button type="button" onClick={() => navigate(`/book/${book.id}`)} className="shrink-0"><BookCover src={book.cover} alt={book.title} className="h-24 w-16 rounded-lg object-cover" /></button><div className="flex min-w-0 flex-1 flex-col"><span className="text-[8px] uppercase tracking-[0.12em] text-[#718477]">{book.genre}</span><h5 className="mt-1 line-clamp-2 text-[11px] font-semibold leading-4 text-[#20352B]">{book.title}</h5><p className="mt-0.5 truncate text-[9px] text-[#597162]">{book.author}</p><div className="mt-auto flex items-center justify-between pt-2"><span className="text-[9px] font-semibold text-[#28634C]">{score}% match</span><button type="button" onClick={() => active ? navigate('/favourites') : toggleFavorite(book.id)} aria-label={`${active ? 'Open' : 'Add'} ${book.title} favourite`} className="text-[#28634C]"><Heart className={`h-3.5 w-3.5 ${active ? 'fill-current' : ''}`} /></button></div><button type="button" onClick={() => addToLibrary(book.id)} className="mt-1 rounded-full bg-[#28634C] px-2 py-1 text-[9px] font-semibold text-white">Save to library</button></div></article>
             })}
           </div>
           {recommended.length === 0 && <div className="py-4 text-center text-xs text-[#597162]"><p>{query ? 'No recommendations match your search.' : 'No recommendations are available yet.'}</p><button type="button" onClick={() => navigate('/recommendations')} className="mt-2 font-semibold text-[#28634C]">Explore recommendations</button></div>}
@@ -1380,7 +1414,7 @@ function ResultsPage({ onLogout, favoriteIds, toggleFavorite, addToLibrary, scan
                     </span>
                     <span className="text-[10px] font-semibold text-[#597162]">Match {score}%</span>
                   </div>
-                  <img src={book.cover} alt={book.title} className="h-36 w-full rounded-[15px] object-cover" />
+                  <BookCover src={book.cover} alt={book.title} className="h-36 w-full rounded-[15px] object-cover" />
                   <div className="mt-2 flex items-start justify-between gap-2">
                     <div className="min-w-0"><p className="truncate text-[9px] uppercase tracking-[0.12em] text-[#718477]">{book.genre}</p><h4 className="mt-0.5 truncate text-xs font-semibold text-[#20352B]">{book.title}</h4><p className="truncate text-[10px] text-[#597162]">{book.author}</p></div>
                     <button aria-label={`${favoriteIds.includes(book.id) ? 'Remove' : 'Add'} ${book.title} ${favoriteIds.includes(book.id) ? 'from' : 'to'} favourites`} onClick={() => toggleFavorite(book.id)} className={`shrink-0 rounded-full p-1.5 ${favoriteIds.includes(book.id) ? 'bg-rose-100 text-rose-600' : 'bg-[#f3f8f4] text-[#20352B]'}`}><Heart className={`h-3.5 w-3.5 ${favoriteIds.includes(book.id) ? 'fill-current' : ''}`} /></button>
@@ -1448,7 +1482,7 @@ function LibraryPage({ onLogout, library, favoriteIds, toggleFavorite, addToLibr
         <div className="grid gap-5 md:grid-cols-2 xl:grid-cols-3">
           {filteredBooks.map(({ book, status }) => (
             <div key={book.id} className="overflow-hidden rounded-[28px] border border-white/40 bg-white/50 p-3">
-              <img src={book.cover} alt={book.title} className="h-56 w-full rounded-[20px] object-cover" />
+              <BookCover src={book.cover} alt={book.title} className="h-56 w-full rounded-[20px] object-cover" />
               <div className="mt-4 space-y-3">
                 <div className="flex items-start justify-between gap-3">
                   <div>
@@ -1515,17 +1549,17 @@ function PageIntro({ eyebrow, title, description, action }: { eyebrow: string; t
 
 function RecommendationsPage({ onLogout, favoriteIds, toggleFavorite, addToLibrary, addToCart }: { onLogout: () => void; favoriteIds: string[]; toggleFavorite: (bookId: string) => void; addToLibrary: (bookId: string) => void; addToCart: (bookId: string) => void }) {
   const navigate = useNavigate()
-  const [results, setResults] = useState<Array<{ book: Book; score: number; category: string; reason: string }>>([])
+  type RecommendationMode = 'personalized' | 'popular' | 'profile'
+  type RecommendationResult = { book: Book; score?: number; category?: string; reason: string }
+  const [mode, setMode] = useState<RecommendationMode>('personalized')
+  const [results, setResults] = useState<RecommendationResult[]>([])
+  const [message, setMessage] = useState('')
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState('')
 
-  const loadRecommendations = async (generate = false) => {
-    if (generate) {
-      setIsLoading(true)
-      setError('')
-    }
-    try {
-      if (generate) {
+  const fetchRecommendations = async (selectedMode: RecommendationMode, refresh = false) => {
+    if (selectedMode === 'profile') {
+      if (refresh) {
         await apiRequest('/api/recommendations/generate', {
           method: 'POST',
           body: JSON.stringify({ books: [] }),
@@ -1536,7 +1570,29 @@ function RecommendationsPage({ onLogout, favoriteIds, toggleFavorite, addToLibra
         const detail = await apiRequest<ApiBook>(`/api/books/${encodeURIComponent(entry.book_id)}`)
         return { book: mapApiBook(detail), score: entry.match_score, category: entry.category, reason: entry.reason }
       }))
-      setResults(hydrated)
+      return { results: hydrated, message: '' }
+    }
+
+    const response = await apiRequest<{
+      fallback: boolean
+      message: string
+      recommendations: Array<ApiBook & { recommendation_score: number | null }>
+    }>(`/api/recommendations/${selectedMode}`)
+    return {
+      message: response.message,
+      results: response.recommendations.map((entry) => ({
+          book: mapApiBook(entry),
+          reason: entry.recommendation_reason,
+          category: selectedMode === 'popular' || response.fallback ? 'POPULAR' : 'ITEM-BASED',
+      })),
+    }
+  }
+
+  const loadRecommendations = async (selectedMode: RecommendationMode, refresh = false) => {
+    try {
+      const loaded = await fetchRecommendations(selectedMode, refresh)
+      setMessage(loaded.message)
+      setResults(loaded.results)
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : 'Could not load recommendations.')
     } finally {
@@ -1544,8 +1600,31 @@ function RecommendationsPage({ onLogout, favoriteIds, toggleFavorite, addToLibra
     }
   }
 
+  const selectRecommendationMode = (selectedMode: RecommendationMode, refresh = false) => {
+    setMode(selectedMode)
+    setIsLoading(true)
+    setError('')
+    setMessage('')
+    void loadRecommendations(selectedMode, refresh)
+  }
+
   useEffect(() => {
-    void loadRecommendations()
+    let active = true
+    void fetchRecommendations('personalized')
+      .then((loaded) => {
+        if (!active) return
+        setMessage(loaded.message)
+        setResults(loaded.results)
+      })
+      .catch((requestError: unknown) => {
+        if (active) setError(requestError instanceof Error ? requestError.message : 'Could not load recommendations.')
+      })
+      .finally(() => {
+        if (active) setIsLoading(false)
+      })
+    return () => {
+      active = false
+    }
   }, [])
 
   return (
@@ -1554,17 +1633,37 @@ function RecommendationsPage({ onLogout, favoriteIds, toggleFavorite, addToLibra
         <PageIntro
           eyebrow="Made for your shelf"
           title="Your Next Recommended Read"
-          description="Book matches based on your saved reading interests and bookshelf."
-          action={<GlassButton className="px-4 py-2.5 text-xs" onClick={() => void loadRecommendations(true)}>Refresh matches</GlassButton>}
+          description={mode === 'profile'
+            ? 'Profile and semantic recommendations from your saved reading interests.'
+            : 'Dataset-based recommendations, matched to books in your Shelf Scan catalogue.'}
+          action={<GlassButton className="px-4 py-2.5 text-xs" onClick={() => selectRecommendationMode(mode, mode === 'profile')}>Refresh matches</GlassButton>}
         />
+        <div className="mb-4 flex flex-wrap gap-2" aria-label="Recommendation type">
+          {([
+            ['personalized', 'For your shelf'],
+            ['popular', 'Popular books'],
+            ['profile', 'Reading profile'],
+          ] as const).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              aria-pressed={mode === value}
+              onClick={() => selectRecommendationMode(value)}
+              className={`rounded-full border px-4 py-2 text-xs font-semibold transition ${mode === value ? 'border-[#28634C] bg-[#28634C] text-white' : 'border-[#dfe5e0] bg-white/65 text-[#28634C]'}`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        {message && <p className="mb-4 rounded-xl bg-[#eef7ef] px-3 py-2 text-xs text-[#28634C]">{message}</p>}
         {error && <p role="alert" className="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">{error}</p>}
         {isLoading ? <p className="rounded-2xl bg-white/45 p-5 text-sm text-[#597162]">Finding books that fit your shelf…</p> : null}
         {!isLoading && results.length === 0 && !error && (
           <div className="rounded-2xl border border-dashed border-[#b8d8c5] bg-white/35 p-7 text-center">
             <BookOpenText className="mx-auto h-8 w-8 text-[#397B5C]" />
             <h4 className="mt-3 font-semibold text-[#20352B]">Your next recommendation is one click away</h4>
-            <p className="mt-1 text-sm text-[#597162]">Save your preferences, then generate a personalized list.</p>
-            <button type="button" onClick={() => void loadRecommendations(true)} className="mt-4 rounded-full bg-[#28634C] px-4 py-2 text-sm font-semibold text-white">Generate recommendations</button>
+            <p className="mt-1 text-sm text-[#597162]">{message || (mode === 'profile' ? 'Save your preferences, then generate a profile-based list.' : 'The catalogue may not yet contain books with ISBNs from the recommendation dataset. Try Discover Books or the Popular books view.')}</p>
+            {mode === 'profile' && <button type="button" onClick={() => selectRecommendationMode('profile', true)} className="mt-4 rounded-full bg-[#28634C] px-4 py-2 text-sm font-semibold text-white">Generate profile recommendations</button>}
           </div>
         )}
         {!isLoading && results.length > 0 && (
@@ -1572,12 +1671,13 @@ function RecommendationsPage({ onLogout, favoriteIds, toggleFavorite, addToLibra
             {results.map(({ book, score, category, reason }) => (
               <article key={book.id} className="rounded-[20px] border border-white/70 bg-white/45 p-3">
                 <div className="flex gap-3">
-                  <img src={book.cover} alt={book.title} className="h-36 w-24 shrink-0 rounded-xl object-cover shadow-md" />
+                  <BookCover src={book.cover} alt={book.title} className="h-36 w-24 shrink-0 rounded-xl object-cover shadow-md" />
                   <div className="min-w-0 flex-1">
-                    <span className={`inline-flex rounded-full px-2 py-1 text-[9px] font-bold tracking-wide ${categoryStyles[category] ?? categoryStyles['SAVE IT']}`}>{category}</span>
+                    <span className={`inline-flex rounded-full px-2 py-1 text-[9px] font-bold tracking-wide ${categoryStyles[category ?? ''] ?? 'border border-[#b8d8c5] bg-[#eef7ef] text-[#28634C]'}`}>{category}</span>
                     <h4 className="mt-2 line-clamp-2 text-sm font-semibold text-[#20352B]">{book.title}</h4>
                     <p className="mt-1 text-[11px] text-[#597162]">{book.author}</p>
-                    <div className="mt-2 flex items-center gap-1 text-[11px] font-semibold text-[#28634C]"><Star className="h-3 w-3 fill-current" /> {score}% match</div>
+                    {score !== undefined && <div className="mt-2 flex items-center gap-1 text-[11px] font-semibold text-[#28634C]"><Star className="h-3 w-3 fill-current" /> {score}% profile match</div>}
+                    {book.averageRating !== null && book.averageRating !== undefined && <p className="mt-2 text-[10px] text-[#597162]">Rating {book.averageRating}{book.ratingsCount ? ` (${book.ratingsCount})` : ''}</p>}
                   </div>
                 </div>
                 <p className="mt-3 line-clamp-2 min-h-9 text-[11px] leading-5 text-[#597162]">{reason}</p>
@@ -1834,7 +1934,7 @@ function BookStorePage({
         {isLoading && <p className="mb-4 rounded-xl bg-white/50 p-4 text-sm text-[#597162]">Searching the connected catalogues…</p>}
         {!error && <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
           {results.map((book) => <article key={book.id} className="flex gap-3 rounded-[20px] border border-white/70 bg-white/45 p-3">
-            <img src={book.cover} alt={book.title} className="h-36 w-24 rounded-xl object-cover shadow-sm" />
+            <BookCover src={book.cover} alt={book.title} className="h-36 w-24 rounded-xl object-cover shadow-sm" />
             <div className="flex min-w-0 flex-1 flex-col">
               <span className="text-[9px] uppercase tracking-[0.14em] text-[#718477]">{book.genre}</span><h4 className="mt-1 text-sm font-semibold text-[#20352B]">{book.title}</h4><p className="mt-1 text-[11px] text-[#597162]">{book.author}</p>
               <p className="mt-2 line-clamp-2 text-[10px] leading-4 text-[#597162]">{book.description}</p>
@@ -1947,7 +2047,7 @@ function ShoppingCartPage({ onLogout }: { onLogout: () => void }) {
             {cart.items.map(({ book: rawBook, quantity, line_total }) => {
               const book = mapApiBook(rawBook)
               return <article key={book.id} className="flex flex-wrap gap-3 rounded-[20px] border border-white/70 bg-white/45 p-3 sm:flex-nowrap">
-                <img src={book.cover} alt={book.title} className="h-28 w-20 rounded-xl object-cover" />
+                <BookCover src={book.cover} alt={book.title} className="h-28 w-20 rounded-xl object-cover" />
                 <div className="min-w-0 flex-1">
                   <h4 className="text-sm font-semibold text-[#20352B]">{book.title}</h4>
                   <p className="mt-1 text-xs text-[#597162]">{book.author}</p>
@@ -2230,7 +2330,7 @@ function FavouritesPage({ onLogout, favoriteIds, toggleFavorite, addToCart }: { 
       <div className="grid gap-5 md:grid-cols-2 xl:grid-cols-3">
         {favourites.map((book) => (
           <div key={book.id} className="overflow-hidden rounded-[28px] border border-white/40 bg-white/50 p-3">
-            <img src={book.cover} alt={book.title} className="h-56 w-full rounded-[20px] object-cover" />
+            <BookCover src={book.cover} alt={book.title} className="h-56 w-full rounded-[20px] object-cover" />
             <div className="mt-4">
               <p className="text-xs uppercase tracking-[0.14em] text-[#718477]">{book.genre}</p>
               <h4 className="mt-2 text-xl font-semibold text-[#20352B]">{book.title}</h4>
@@ -2290,7 +2390,7 @@ function BookDetailsPage({ onLogout, favoriteIds, toggleFavorite, addToLibrary, 
     <AppShell pageTitle={book.title} subtitle="Book details" onLogout={onLogout}>
       <div className="grid gap-6 lg:grid-cols-[0.9fr_1.1fr]">
         <div className="rounded-[30px] border border-white/50 bg-white/30 p-5 shadow-[0_20px_50px_rgba(32,53,43,0.08)] backdrop-blur-xl">
-          <img src={book.cover} alt={book.title} className="h-[430px] w-full rounded-[28px] object-cover" />
+          <BookCover src={book.cover} alt={book.title} className="h-[430px] w-full rounded-[28px] object-cover" />
         </div>
 
         <div className="space-y-5 rounded-[30px] border border-white/50 bg-white/30 p-5 shadow-[0_20px_50px_rgba(32,53,43,0.08)] backdrop-blur-xl">
