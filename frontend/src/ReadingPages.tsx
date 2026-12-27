@@ -252,19 +252,24 @@ export function MyReadingPage() {
   const [language, setLanguage] = useState('English')
   const [file, setFile] = useState<File | null>(null)
 
-  const loadBooks = async () => {
-    try {
-      setBooks(await apiRequest<DigitalBook[]>('/api/reading'))
-      setError('')
-    } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : 'Could not load your reading shelf.')
-    } finally {
-      setLoading(false)
-    }
-  }
-
   useEffect(() => {
-    void loadBooks()
+    let active = true
+    void (async () => {
+      try {
+        const nextBooks = await apiRequest<DigitalBook[]>('/api/reading')
+        if (active) {
+          setBooks(nextBooks)
+          setError('')
+        }
+      } catch (requestError) {
+        if (active) setError(requestError instanceof Error ? requestError.message : 'Could not load your reading shelf.')
+      } finally {
+        if (active) setLoading(false)
+      }
+    })()
+    return () => {
+      active = false
+    }
   }, [])
 
   const handleUpload = async (event: FormEvent<HTMLFormElement>) => {
@@ -530,9 +535,9 @@ export function ReaderPage() {
     let localBook: EpubBook | null = null
     let localEpubEngine: EpubEngine | null = null
     let localPdfDocument: PDFDocumentProxy | null = null
-    setLoading(true)
-    setError('')
     void (async () => {
+      setLoading(true)
+      setError('')
       try {
         const [metadata, fileResponse, savedBookmarks] = await Promise.all([
           apiRequest<DigitalBook>(`/api/digital-books/${encodeURIComponent(id)}`),
